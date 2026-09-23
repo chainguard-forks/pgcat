@@ -635,6 +635,18 @@ where
     }
 }
 
+/// Upper bound on the declared length of a single protocol message, in bytes,
+/// including the 4-byte length field itself. This is PostgreSQL's own
+/// `PQ_LARGE_MESSAGE_LIMIT`, so a pooler enforcing it can never refuse a
+/// message the server would have accepted.
+///
+/// The length prefix is client-controlled and must be validated before it is
+/// used to size a buffer. Without this bound a single authenticated client
+/// could make the pooler allocate and fill up to 2 GiB per connection by
+/// declaring a large length and never sending the body, and a negative length
+/// panicked on `capacity overflow` before the old post-allocation check ran.
+pub const MAX_MESSAGE_LEN: i32 = 1024 * 1024 * 1024;
+
 /// Read a complete message from the socket.
 pub async fn read_message<S>(stream: &mut S) -> Result<BytesMut, Error>
 where
@@ -660,6 +672,17 @@ where
         }
     };
 
+    // Validate the client-supplied length before it is used to size anything.
+    // The length includes its own 4 bytes, so anything below 4 is malformed,
+    // and anything above MAX_MESSAGE_LEN is larger than PostgreSQL itself
+    // would accept. This check must run before the allocation below.
+    if !(4..=MAX_MESSAGE_LEN).contains(&len) {
+        return Err(Error::SocketError(format!(
+            "Error reading message from socket - Code: {:?} - Length {:?}, Error: {:?}",
+            code, len, "Unexpected length value for message"
+        )));
+    }
+
     let mut bytes = BytesMut::with_capacity(len as usize + 1);
 
     bytes.put_u8(code);
@@ -669,14 +692,6 @@ where
 
     let slice_start = mem::size_of::<u8>() + mem::size_of::<i32>();
     let slice_end = slice_start + len as usize - mem::size_of::<i32>();
-
-    // Avoids a panic
-    if slice_end < slice_start {
-        return Err(Error::SocketError(format!(
-            "Error reading message from socket - Code: {:?} - Length {:?}, Error: {:?}",
-            code, len, "Unexpected length value for message"
-        )));
-    }
 
     match stream.read_exact(&mut bytes[slice_start..slice_end]).await {
         Ok(_) => (),
@@ -1431,8 +1446,70 @@ impl PgErrorMsg {
 
 #[cfg(test)]
 mod tests {
-    use crate::messages::PgErrorMsg;
+    use crate::errors::Error;
+    use crate::messages::{read_message, PgErrorMsg, MAX_MESSAGE_LEN};
+    use bytes::BufMut;
     use log::{error, info};
+    use tokio::io::AsyncWriteExt;
+
+    /// Frame a message as the wire would carry it: one code byte, a big-endian
+    /// i32 length (which includes its own 4 bytes), then the body.
+    fn framed(code: u8, len: i32, body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(5 + body.len());
+        out.put_u8(code);
+        out.put_i32(len);
+        out.extend_from_slice(body);
+        out
+    }
+
+    async fn read_framed(wire: &[u8]) -> Result<bytes::BytesMut, Error> {
+        let (mut client, mut server) = tokio::io::duplex(64);
+        client.write_all(wire).await.unwrap();
+        drop(client);
+        read_message(&mut server).await
+    }
+
+    #[tokio::test]
+    async fn read_message_accepts_well_formed_lengths() {
+        let msg = read_framed(&framed(b'Q', 4 + 5, b"hello")).await.unwrap();
+        assert_eq!(&msg[..], &framed(b'Q', 9, b"hello")[..]);
+
+        // A length of exactly 4 is a message with an empty body.
+        let msg = read_framed(&framed(b'S', 4, b"")).await.unwrap();
+        assert_eq!(&msg[..], &framed(b'S', 4, b"")[..]);
+    }
+
+    /// The declared length is client-controlled and must be range-checked
+    /// before it is used to size a buffer. Before the check was hoisted, a
+    /// negative length panicked with `capacity overflow` and a huge positive
+    /// one allocated and filled up to 2 GiB before anything was read.
+    #[tokio::test]
+    async fn read_message_rejects_out_of_range_lengths_before_allocating() {
+        for len in [
+            0,
+            1,
+            2,
+            3,
+            -1,
+            -1000,
+            i32::MIN,
+            i32::MIN + 4,
+            MAX_MESSAGE_LEN + 1,
+            i32::MAX,
+        ] {
+            // Only the header is written: if the length were used before being
+            // validated, the huge values would allocate here.
+            match read_framed(&framed(b'Q', len, b"")).await {
+                Err(Error::SocketError(msg)) => {
+                    assert!(
+                        msg.contains("Unexpected length value"),
+                        "len {len}: unexpected error text {msg:?}"
+                    );
+                }
+                other => panic!("len {len}: expected SocketError, got {other:?}"),
+            }
+        }
+    }
 
     fn field(kind: char, content: &str) -> Vec<u8> {
         format!("{kind}{content}\0").as_bytes().to_vec()

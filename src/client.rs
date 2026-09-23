@@ -326,6 +326,13 @@ where
         Err(_) => return Err(Error::ClientBadStartup),
     };
 
+    // The length is client-controlled and this runs before any credential has
+    // been presented; validate it before sizing the buffer (see
+    // messages::MAX_MESSAGE_LEN).
+    if !(4..=crate::messages::MAX_MESSAGE_LEN).contains(&len) {
+        return Err(Error::ClientBadStartup);
+    }
+
     // Get the rest of the message.
     let mut startup = vec![0u8; len as usize - 4];
     match stream.read_exact(&mut startup).await {
@@ -512,6 +519,16 @@ where
                 ))
             }
         };
+
+        // Client-controlled length on an unauthenticated connection; validate
+        // before sizing the buffer (see messages::MAX_MESSAGE_LEN). Note that
+        // `len - 4` wraps for i32::MIN, so the range check must come first.
+        if !(4..=crate::messages::MAX_MESSAGE_LEN).contains(&len) {
+            return Err(Error::ClientSocketError(
+                "password message length".into(),
+                client_identifier,
+            ));
+        }
 
         let mut password_response = vec![0u8; (len - 4) as usize];
 
