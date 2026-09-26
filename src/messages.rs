@@ -637,15 +637,23 @@ where
 
 /// Upper bound on the declared length of a single protocol message, in bytes,
 /// including the 4-byte length field itself. This is PostgreSQL's own
-/// `PQ_LARGE_MESSAGE_LIMIT`, so a pooler enforcing it can never refuse a
-/// message the server would have accepted.
+/// `PQ_LARGE_MESSAGE_LIMIT` (`MaxAllocSize - 1`, compared against the declared
+/// length before the 4 bytes are subtracted), so a pooler enforcing it can
+/// never refuse a message the server would have accepted.
 ///
 /// The length prefix is client-controlled and must be validated before it is
 /// used to size a buffer. Without this bound a single authenticated client
 /// could make the pooler allocate and fill up to 2 GiB per connection by
 /// declaring a large length and never sending the body, and a negative length
 /// panicked on `capacity overflow` before the old post-allocation check ran.
-pub const MAX_MESSAGE_LEN: i32 = 1024 * 1024 * 1024;
+///
+/// This bounds the cost rather than removing it: read_message() still sizes
+/// and fills the buffer from the declared length before the body arrives, so
+/// an authenticated client can hold up to this much per connection. Reading
+/// the body incrementally would remove that and is left for a later change.
+/// The unauthenticated reads in client.rs use much smaller, phase-specific
+/// limits (see constants::MAX_STARTUP_PACKET_LEN and MAX_AUTH_TOKEN_LEN).
+pub const MAX_MESSAGE_LEN: i32 = 1024 * 1024 * 1024 - 2;
 
 /// Read a complete message from the socket.
 pub async fn read_message<S>(stream: &mut S) -> Result<BytesMut, Error>
