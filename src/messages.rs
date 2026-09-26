@@ -762,6 +762,68 @@ pub fn configure_socket(stream: &TcpStream) {
     }
 }
 
+/// Bounds-checked reads over a message buffer.
+///
+/// The `Buf` getters panic when the buffer is shorter than the value being
+/// read. The extended-protocol parsers run on client-supplied bytes inside the
+/// transaction loop while a server connection is checked out, and a panic there
+/// unwinds the client's task, so a truncated message must be reported as an
+/// error instead.
+pub trait CheckedBuf {
+    fn try_u8(&mut self) -> Result<u8, Error>;
+    fn try_i16(&mut self) -> Result<i16, Error>;
+    fn try_i32(&mut self) -> Result<i32, Error>;
+    fn try_skip(&mut self, n: usize) -> Result<(), Error>;
+    fn try_bytes(&mut self, n: usize) -> Result<BytesMut, Error>;
+}
+
+fn short_message(needed: usize, remaining: usize) -> Error {
+    Error::ParseBytesError(format!(
+        "Message too short: needed {} byte(s), {} remaining",
+        needed, remaining
+    ))
+}
+
+impl<B: Buf> CheckedBuf for B {
+    fn try_u8(&mut self) -> Result<u8, Error> {
+        if self.remaining() < 1 {
+            return Err(short_message(1, self.remaining()));
+        }
+        Ok(self.get_u8())
+    }
+
+    fn try_i16(&mut self) -> Result<i16, Error> {
+        if self.remaining() < 2 {
+            return Err(short_message(2, self.remaining()));
+        }
+        Ok(self.get_i16())
+    }
+
+    fn try_i32(&mut self) -> Result<i32, Error> {
+        if self.remaining() < 4 {
+            return Err(short_message(4, self.remaining()));
+        }
+        Ok(self.get_i32())
+    }
+
+    fn try_skip(&mut self, n: usize) -> Result<(), Error> {
+        if self.remaining() < n {
+            return Err(short_message(n, self.remaining()));
+        }
+        self.advance(n);
+        Ok(())
+    }
+
+    fn try_bytes(&mut self, n: usize) -> Result<BytesMut, Error> {
+        if self.remaining() < n {
+            return Err(short_message(n, self.remaining()));
+        }
+        let mut out = BytesMut::zeroed(n);
+        self.copy_to_slice(&mut out);
+        Ok(out)
+    }
+}
+
 pub trait BytesMutReader {
     fn read_string(&mut self) -> Result<String, Error>;
 }
@@ -772,7 +834,15 @@ impl BytesMutReader for Cursor<&BytesMut> {
     fn read_string(&mut self) -> Result<String, Error> {
         let mut buf = vec![];
         match self.read_until(b'\0', &mut buf) {
-            Ok(_) => Ok(String::from_utf8_lossy(&buf[..buf.len() - 1]).to_string()),
+            // read_until also returns Ok at end of input with no terminator
+            // (possibly with an empty buffer), which must not be treated as a
+            // string.
+            Ok(_) if buf.last() == Some(&b'\0') => {
+                Ok(String::from_utf8_lossy(&buf[..buf.len() - 1]).to_string())
+            }
+            Ok(_) => Err(Error::ParseBytesError(
+                "Could not read string: missing terminator".to_string(),
+            )),
             Err(err) => Err(Error::ParseBytesError(err.to_string())),
         }
     }
@@ -856,15 +926,15 @@ impl TryFrom<&BytesMut> for Parse {
 
     fn try_from(buf: &BytesMut) -> Result<Parse, Error> {
         let mut cursor = Cursor::new(buf);
-        let code = cursor.get_u8() as char;
-        let len = cursor.get_i32();
+        let code = cursor.try_u8()? as char;
+        let len = cursor.try_i32()?;
         let name = cursor.read_string()?;
         let query = cursor.read_string()?;
-        let num_params = cursor.get_i16();
+        let num_params = cursor.try_i16()?;
         let mut param_types = Vec::new();
 
         for _ in 0..num_params {
-            param_types.push(cursor.get_i32());
+            param_types.push(cursor.try_i32()?);
         }
 
         Ok(Parse {
@@ -932,7 +1002,7 @@ impl Parse {
     pub fn get_name(buf: &BytesMut) -> Result<String, Error> {
         let mut cursor = Cursor::new(buf);
         // Skip the code and length
-        cursor.advance(mem::size_of::<u8>() + mem::size_of::<i32>());
+        cursor.try_skip(mem::size_of::<u8>() + mem::size_of::<i32>())?;
         cursor.read_string()
     }
 
@@ -984,29 +1054,29 @@ impl TryFrom<&BytesMut> for Bind {
 
     fn try_from(buf: &BytesMut) -> Result<Bind, Error> {
         let mut cursor = Cursor::new(buf);
-        let code = cursor.get_u8() as char;
-        let len = cursor.get_i32();
+        let code = cursor.try_u8()? as char;
+        let len = cursor.try_i32()?;
         let portal = cursor.read_string()?;
         let prepared_statement = cursor.read_string()?;
-        let num_param_format_codes = cursor.get_i16();
+        let num_param_format_codes = cursor.try_i16()?;
         let mut param_format_codes = Vec::new();
 
         for _ in 0..num_param_format_codes {
-            param_format_codes.push(cursor.get_i16());
+            param_format_codes.push(cursor.try_i16()?);
         }
 
-        let num_param_values = cursor.get_i16();
+        let num_param_values = cursor.try_i16()?;
         let mut param_values = Vec::new();
 
         for _ in 0..num_param_values {
-            let param_len = cursor.get_i32();
+            let param_len = cursor.try_i32()?;
             // There is special occasion when the parameter is NULL
             // In that case, param length is defined as -1
             // So if the passed parameter len is over 0
             if param_len > 0 {
-                let mut param = BytesMut::with_capacity(param_len as usize);
-                param.resize(param_len as usize, b'0');
-                cursor.copy_to_slice(&mut param);
+                // The declared parameter length is client-controlled and must
+                // not exceed what is left of the message.
+                let param = cursor.try_bytes(param_len as usize)?;
                 // we push and the length and the parameter into vector
                 param_values.push((param_len, param));
             } else {
@@ -1017,11 +1087,11 @@ impl TryFrom<&BytesMut> for Bind {
             }
         }
 
-        let num_result_column_format_codes = cursor.get_i16();
+        let num_result_column_format_codes = cursor.try_i16()?;
         let mut result_columns_format_codes = Vec::new();
 
         for _ in 0..num_result_column_format_codes {
-            result_columns_format_codes.push(cursor.get_i16());
+            result_columns_format_codes.push(cursor.try_i16()?);
         }
 
         Ok(Bind {
@@ -1091,7 +1161,7 @@ impl Bind {
     pub fn get_name(buf: &BytesMut) -> Result<String, Error> {
         let mut cursor = Cursor::new(buf);
         // Skip the code and length
-        cursor.advance(mem::size_of::<u8>() + mem::size_of::<i32>());
+        cursor.try_skip(mem::size_of::<u8>() + mem::size_of::<i32>())?;
         cursor.read_string()?;
         cursor.read_string()
     }
@@ -1100,8 +1170,8 @@ impl Bind {
     pub fn rename(buf: BytesMut, new_name: &str) -> Result<BytesMut, Error> {
         let mut cursor = Cursor::new(&buf);
         // Read basic data from the cursor
-        let code = cursor.get_u8();
-        let current_len = cursor.get_i32();
+        let code = cursor.try_u8()?;
+        let current_len = cursor.try_i32()?;
         let portal = cursor.read_string()?;
         let prepared_statement = cursor.read_string()?;
 
@@ -1145,9 +1215,9 @@ impl TryFrom<&BytesMut> for Describe {
 
     fn try_from(bytes: &BytesMut) -> Result<Describe, Error> {
         let mut cursor = Cursor::new(bytes);
-        let code = cursor.get_u8() as char;
-        let len = cursor.get_i32();
-        let target = cursor.get_u8() as char;
+        let code = cursor.try_u8()? as char;
+        let len = cursor.try_i32()?;
+        let target = cursor.try_u8()? as char;
         let statement_name = cursor.read_string()?;
 
         Ok(Describe {
@@ -1213,9 +1283,9 @@ impl TryFrom<&BytesMut> for Close {
 
     fn try_from(bytes: &BytesMut) -> Result<Close, Error> {
         let mut cursor = Cursor::new(bytes);
-        let code = cursor.get_u8() as char;
-        let len = cursor.get_i32();
-        let close_type = cursor.get_u8() as char;
+        let code = cursor.try_u8()? as char;
+        let len = cursor.try_i32()?;
+        let close_type = cursor.try_u8()? as char;
         let name = cursor.read_string()?;
 
         Ok(Close {
