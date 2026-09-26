@@ -25,6 +25,8 @@ jobs:
 
       - name: Checkout
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
 
       - name: Start PostgreSQL containers
         run: |
@@ -100,7 +102,7 @@ jobs:
             --network host \
             -v "${{ github.workspace }}:/app" \
             -w /app \
-            ghcr.io/postgresml/pgcat-ci:latest \
+            ghcr.io/postgresml/pgcat-ci@sha256:b6ba52cd4f02322219bff173f2d4512d91be1f7c417d20aa53dadfba98fc8509 \
             bash -c "rustup default stable && cargo fmt --check"
 
       - name: Lint (clippy)
@@ -109,7 +111,7 @@ jobs:
             --network host \
             -v "${{ github.workspace }}:/app" \
             -w /app \
-            ghcr.io/postgresml/pgcat-ci:latest \
+            ghcr.io/postgresml/pgcat-ci@sha256:b6ba52cd4f02322219bff173f2d4512d91be1f7c417d20aa53dadfba98fc8509 \
             bash -c "cargo clippy --all --all-targets"
 
       - name: Build
@@ -118,7 +120,7 @@ jobs:
             --network host \
             -v "${{ github.workspace }}:/app" \
             -w /app \
-            ghcr.io/postgresml/pgcat-ci:latest \
+            ghcr.io/postgresml/pgcat-ci@sha256:b6ba52cd4f02322219bff173f2d4512d91be1f7c417d20aa53dadfba98fc8509 \
             bash -c "cargo build"
 
       - name: Unit tests
@@ -127,7 +129,7 @@ jobs:
             --network host \
             -v "${{ github.workspace }}:/app" \
             -w /app \
-            ghcr.io/postgresml/pgcat-ci:latest \
+            ghcr.io/postgresml/pgcat-ci@sha256:b6ba52cd4f02322219bff173f2d4512d91be1f7c417d20aa53dadfba98fc8509 \
             bash -c "cargo test"
 
       - name: Integration tests
@@ -136,7 +138,7 @@ jobs:
             --network host \
             -v "${{ github.workspace }}:/app" \
             -w /app \
-            ghcr.io/postgresml/pgcat-ci:latest \
+            ghcr.io/postgresml/pgcat-ci@sha256:b6ba52cd4f02322219bff173f2d4512d91be1f7c417d20aa53dadfba98fc8509 \
             bash -c "bash .circleci/run_tests.sh"
 
       - name: Cleanup
