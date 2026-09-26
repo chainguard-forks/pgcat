@@ -327,9 +327,9 @@ where
     };
 
     // The length is client-controlled and this runs before any credential has
-    // been presented; validate it before sizing the buffer (see
-    // messages::MAX_MESSAGE_LEN).
-    if !(4..=crate::messages::MAX_MESSAGE_LEN).contains(&len) {
+    // been presented; validate it before sizing the buffer. PostgreSQL rejects
+    // anything outside 8..=10004 with "invalid length of startup packet".
+    if !(MIN_STARTUP_PACKET_LEN..=MAX_STARTUP_PACKET_LEN).contains(&len) {
         return Err(Error::ClientBadStartup);
     }
 
@@ -351,7 +351,14 @@ where
         PROTOCOL_VERSION_NUMBER => Ok((ClientConnectionType::Startup, bytes)),
 
         // Client is requesting to cancel a running query (plain text connection).
-        CANCEL_REQUEST_CODE => Ok((ClientConnectionType::CancelQuery, bytes)),
+        // The request is a fixed 16 bytes; Client::cancel reads the process id
+        // and secret key from what follows the code without further checks.
+        CANCEL_REQUEST_CODE => {
+            if len != CANCEL_REQUEST_LEN {
+                return Err(Error::ClientBadStartup);
+            }
+            Ok((ClientConnectionType::CancelQuery, bytes))
+        }
 
         // Something else, probably something is wrong and it's not our fault,
         // e.g. badly implemented Postgres client.
@@ -521,9 +528,10 @@ where
         };
 
         // Client-controlled length on an unauthenticated connection; validate
-        // before sizing the buffer (see messages::MAX_MESSAGE_LEN). Note that
-        // `len - 4` wraps for i32::MIN, so the range check must come first.
-        if !(4..=crate::messages::MAX_MESSAGE_LEN).contains(&len) {
+        // before sizing the buffer, using PostgreSQL's own limit for this
+        // phase rather than the general message limit. Note that `len - 4`
+        // wraps for i32::MIN, so the range check must come first.
+        if !(4..=MAX_AUTH_TOKEN_LEN).contains(&len) {
             return Err(Error::ClientSocketError(
                 "password message length".into(),
                 client_identifier,

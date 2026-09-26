@@ -11,6 +11,22 @@ pub const SSL_REQUEST_CODE: i32 = 80877103;
 // CancelRequest: the cancel request code.
 pub const CANCEL_REQUEST_CODE: i32 = 80877102;
 
+/// Smallest declared length of a startup packet: the length word plus the
+/// 4-byte protocol/request code.
+pub const MIN_STARTUP_PACKET_LEN: i32 = 8;
+
+/// Largest declared length of a startup packet. PostgreSQL's
+/// MAX_STARTUP_PACKET_LENGTH is 10000 bytes after the length word.
+pub const MAX_STARTUP_PACKET_LEN: i32 = 10000 + 4;
+
+/// Declared length of a CancelRequest: length word, request code, process
+/// id and secret key.
+pub const CANCEL_REQUEST_LEN: i32 = 16;
+
+/// Largest declared length of a PasswordMessage, PostgreSQL's
+/// PG_MAX_AUTH_TOKEN_LENGTH (the length word is included in the comparison).
+pub const MAX_AUTH_TOKEN_LEN: i32 = 65535;
+
 // AuthenticationMD5Password
 pub const MD5_ENCRYPTED_PASSWORD: i32 = 5;
 
