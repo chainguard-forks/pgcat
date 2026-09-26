@@ -2049,3 +2049,140 @@ impl<S, T> Drop for Client<S, T> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{get_startup, Client, ClientConnectionType};
+    use crate::constants::{CANCEL_REQUEST_CODE, PROTOCOL_VERSION_NUMBER};
+    use tokio::io::AsyncWriteExt;
+
+    /// Outcome of feeding one startup-phase packet to the pooler, with panics
+    /// caught so a table row can report them instead of aborting the test.
+    #[derive(Debug, PartialEq)]
+    enum Outcome {
+        Startup,
+        Cancel,
+        Rejected,
+        Panicked,
+    }
+
+    /// Frame a startup-phase packet: an i32 length that includes itself, then
+    /// `body` (normally a 4-byte request code plus payload), zero-padded or
+    /// truncated so the body matches `len - 4` when that is non-negative.
+    fn packet(len: i32, body: &[u8]) -> Vec<u8> {
+        let mut wire = len.to_be_bytes().to_vec();
+        let body_len = if len >= 4 { (len - 4) as usize } else { 0 };
+        wire.extend_from_slice(&body[..body.len().min(body_len)]);
+        wire.resize(4 + body_len, 0);
+        wire
+    }
+
+    /// Run get_startup(), and Client::cancel() for cancel requests, on one
+    /// packet in its own task so a panic is observed rather than propagated.
+    async fn run_startup(wire: Vec<u8>) -> Outcome {
+        let task = tokio::spawn(async move {
+            let (mut client, mut server) = tokio::io::duplex(1 << 16);
+            client.write_all(&wire).await.unwrap();
+            drop(client);
+            match get_startup(&mut server).await {
+                Ok((ClientConnectionType::Startup, _)) => Outcome::Startup,
+                Ok((ClientConnectionType::Tls, _)) => Outcome::Startup,
+                Ok((ClientConnectionType::CancelQuery, bytes)) => {
+                    let (read, write) = tokio::io::split(server);
+                    let (_tx, rx) = tokio::sync::broadcast::channel(1);
+                    let map = std::sync::Arc::new(parking_lot::Mutex::new(
+                        std::collections::HashMap::new(),
+                    ));
+                    match Client::cancel(
+                        read,
+                        write,
+                        "127.0.0.1:1".parse().unwrap(),
+                        bytes,
+                        map,
+                        rx,
+                    )
+                    .await
+                    {
+                        Ok(_) => Outcome::Cancel,
+                        Err(_) => Outcome::Rejected,
+                    }
+                }
+                Err(_) => Outcome::Rejected,
+            }
+        });
+        match task.await {
+            Ok(outcome) => outcome,
+            Err(err) if err.is_panic() => Outcome::Panicked,
+            Err(err) => panic!("startup task failed: {err:?}"),
+        }
+    }
+
+    /// PostgreSQL accepts a declared startup length of 8..=10004 (the length
+    /// word plus at least the 4-byte protocol code, and at most
+    /// MAX_STARTUP_PACKET_LENGTH after the length word). This is
+    /// unauthenticated input: out-of-range lengths must be rejected, never
+    /// panic, and never size a large allocation.
+    #[tokio::test]
+    async fn get_startup_validates_declared_length() {
+        let startup = PROTOCOL_VERSION_NUMBER.to_be_bytes();
+        let cases: &[(&str, i32, Outcome)] = &[
+            ("minimum valid startup (code only)", 8, Outcome::Startup),
+            ("maximum valid startup", 10004, Outcome::Startup),
+            ("rejects length below the length word", 3, Outcome::Rejected),
+            ("rejects length 4 (no protocol code)", 4, Outcome::Rejected),
+            (
+                "rejects length 5 (truncated protocol code)",
+                5,
+                Outcome::Rejected,
+            ),
+            (
+                "rejects length 7 (truncated protocol code)",
+                7,
+                Outcome::Rejected,
+            ),
+            (
+                "rejects length above PostgreSQL's startup limit",
+                10005,
+                Outcome::Rejected,
+            ),
+            ("rejects negative length", -1, Outcome::Rejected),
+            ("rejects i32::MIN", i32::MIN, Outcome::Rejected),
+        ];
+        let mut failures = vec![];
+        for (name, len, want) in cases {
+            let got = run_startup(packet(*len, &startup)).await;
+            if got != *want {
+                failures.push(format!("{name}: len={len} want {want:?}, got {got:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+
+    /// A CancelRequest is exactly 16 bytes: length, cancel code, process ID,
+    /// secret key. Shorter packets carrying the cancel code must be rejected
+    /// (in get_startup or Client::cancel), never panic.
+    #[tokio::test]
+    async fn cancel_request_requires_exactly_16_bytes() {
+        let mut body = CANCEL_REQUEST_CODE.to_be_bytes().to_vec();
+        body.extend_from_slice(&1234i32.to_be_bytes()); // process ID
+        body.extend_from_slice(&5678i32.to_be_bytes()); // secret key
+        let cases: &[(&str, i32, Outcome)] = &[
+            ("accepts a complete cancel request", 16, Outcome::Cancel),
+            ("rejects cancel code with no keys", 8, Outcome::Rejected),
+            (
+                "rejects cancel code with process ID only",
+                12,
+                Outcome::Rejected,
+            ),
+            ("rejects truncated secret key", 15, Outcome::Rejected),
+        ];
+        let mut failures = vec![];
+        for (name, len, want) in cases {
+            let got = run_startup(packet(*len, &body)).await;
+            if got != *want {
+                failures.push(format!("{name}: len={len} want {want:?}, got {got:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+}

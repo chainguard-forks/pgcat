@@ -1589,6 +1589,76 @@ mod tests {
         }
     }
 
+    /// The extended-protocol parsers run on client bytes inside the
+    /// transaction loop, while a server connection is checked out. A
+    /// well-framed message (length in range) with a truncated body must be
+    /// rejected with Err. A panic there skips checkin_cleanup() and returns the
+    /// backend to the pool with the client's transaction and session state.
+    #[test]
+    fn extended_protocol_parsers_reject_truncated_bodies() {
+        use crate::messages::{Bind, Close, Describe, Parse};
+        use bytes::BytesMut;
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        fn msg(code: u8, body: &[u8]) -> BytesMut {
+            let mut m = BytesMut::new();
+            m.put_u8(code);
+            m.put_i32(4 + body.len() as i32);
+            m.put_slice(body);
+            m
+        }
+
+        type Parser = fn(&BytesMut) -> Result<(), Error>;
+        let cases: &[(&str, BytesMut, Parser)] = &[
+            (
+                "Close: empty body (parsed in default config)",
+                msg(b'C', b""),
+                |m| Close::try_from(m).map(|_| ()),
+            ),
+            (
+                "Close: type byte, no name terminator",
+                msg(b'C', b"S"),
+                |m| Close::try_from(m).map(|_| ()),
+            ),
+            ("Describe: empty body", msg(b'D', b""), |m| {
+                Describe::try_from(m).map(|_| ())
+            }),
+            ("Parse::get_name: empty body", msg(b'P', b""), |m| {
+                Parse::get_name(m).map(|_| ())
+            }),
+            (
+                "Parse: param count exceeds body",
+                msg(b'P', b"\0\0\x00\x10"),
+                |m| Parse::try_from(m).map(|_| ()),
+            ),
+            ("Bind::get_name: empty body", msg(b'B', b""), |m| {
+                Bind::get_name(m).map(|_| ())
+            }),
+            (
+                "Bind: parameter length exceeds body",
+                msg(b'B', b"\0\0\x00\x00\x00\x01\x7f\xff\xff\xff"),
+                |m| Bind::try_from(m).map(|_| ()),
+            ),
+        ];
+
+        let mut failures = vec![];
+        for (name, m, parse) in cases {
+            match catch_unwind(AssertUnwindSafe(|| parse(m))) {
+                Ok(Err(_)) => {}
+                Ok(Ok(())) => failures.push(format!("{name}: accepted {:?}", &m[..])),
+                Err(p) => {
+                    let why = p
+                        .downcast_ref::<String>()
+                        .cloned()
+                        .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
+                        .unwrap_or_default();
+                    failures.push(format!("{name}: panicked ({why}) on {:?}", &m[..]));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+
     fn field(kind: char, content: &str) -> Vec<u8> {
         format!("{kind}{content}\0").as_bytes().to_vec()
     }
