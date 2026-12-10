@@ -1571,6 +1571,61 @@ mod tests {
         assert_eq!(&msg[..], &framed(b'S', 4, b"")[..]);
     }
 
+    /// Clients pipeline messages, so read_message() must consume exactly one
+    /// message and leave the next one, and anything after it, on the stream,
+    /// however the bytes are split across reads.
+    #[tokio::test]
+    async fn read_message_consumes_exactly_one_message() {
+        let cases = [
+            ("small body, whole stream", 5, usize::MAX),
+            ("small body, 1-byte reads", 5, 1),
+            ("small body, 7-byte reads", 5, 7),
+            (
+                "body larger than the preallocation, whole stream",
+                70_000,
+                usize::MAX,
+            ),
+            (
+                "body larger than the preallocation, 4093-byte reads",
+                70_000,
+                4093,
+            ),
+        ];
+
+        for (name, body_len, chunk) in cases {
+            let body: Vec<u8> = (0..body_len).map(|i| (i % 251) as u8).collect();
+            let first = framed(b'Q', 4 + body_len as i32, &body);
+            let second = framed(b'S', 4, b"");
+            let trailing = b"trailing bytes";
+            let wire = [&first[..], &second[..], &trailing[..]].concat();
+
+            let mut stream = tokio_test::io::Builder::new();
+            for piece in wire.chunks(chunk.min(wire.len())) {
+                stream.read(piece);
+            }
+            let mut stream = stream.build();
+
+            let got = read_message(&mut stream).await;
+            assert_eq!(
+                got.as_ref().map(|m| &m[..]).ok(),
+                Some(&first[..]),
+                "{name}: first message (got len {:?})",
+                got.as_ref().map(|m| m.len())
+            );
+            let got = read_message(&mut stream).await;
+            assert_eq!(
+                got.as_ref().map(|m| &m[..]).ok(),
+                Some(&second[..]),
+                "{name}: second message (got {got:?})"
+            );
+            let mut rest = Vec::new();
+            tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut rest)
+                .await
+                .unwrap();
+            assert_eq!(&rest[..], &trailing[..], "{name}: bytes after the messages");
+        }
+    }
+
     /// The declared length is client-controlled and must be range-checked
     /// before it is used to size a buffer. Before the check was hoisted, a
     /// negative length panicked with `capacity overflow` and a huge positive
