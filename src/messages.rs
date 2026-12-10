@@ -647,13 +647,18 @@ where
 /// declaring a large length and never sending the body, and a negative length
 /// panicked on `capacity overflow` before the old post-allocation check ran.
 ///
-/// This bounds the cost rather than removing it: read_message() still sizes
-/// and fills the buffer from the declared length before the body arrives, so
-/// an authenticated client can hold up to this much per connection. Reading
-/// the body incrementally would remove that and is left for a later change.
-/// The unauthenticated reads in client.rs use much smaller, phase-specific
-/// limits (see constants::MAX_STARTUP_PACKET_LEN and MAX_AUTH_TOKEN_LEN).
+/// The cap alone does not bound memory: a client may declare a length up to
+/// this and withhold the body. read_message() therefore grows its buffer only
+/// as body bytes arrive (see MESSAGE_PREALLOCATION). The unauthenticated reads
+/// in client.rs use much smaller, phase-specific limits (see
+/// constants::MAX_STARTUP_PACKET_LEN and MAX_AUTH_TOKEN_LEN).
 pub const MAX_MESSAGE_LEN: i32 = 1024 * 1024 * 1024 - 2;
+
+/// Most memory read_message() reserves for a message before its body arrives,
+/// and the most extra space it requests in one step while reading the body.
+/// (BytesMut may round a request up, but the buffer stays proportional to the
+/// bytes received.)
+const MESSAGE_PREALLOCATION: usize = 64 * 1024;
 
 /// Read a complete message from the socket.
 pub async fn read_message<S>(stream: &mut S) -> Result<BytesMut, Error>
@@ -691,25 +696,30 @@ where
         )));
     }
 
-    let mut bytes = BytesMut::with_capacity(len as usize + 1);
+    // The declared length is the client's claim, not bytes it has sent. Size
+    // the buffer from what actually arrives: reserve at most
+    // MESSAGE_PREALLOCATION up front and grow as the body is read, so a client
+    // that declares a large length and withholds the body costs no more than
+    // that.
+    let total = mem::size_of::<u8>() + len as usize;
+    let mut bytes = BytesMut::with_capacity(total.min(MESSAGE_PREALLOCATION));
 
     bytes.put_u8(code);
     bytes.put_i32(len);
 
-    bytes.resize(bytes.len() + len as usize - mem::size_of::<i32>(), b'0');
-
-    let slice_start = mem::size_of::<u8>() + mem::size_of::<i32>();
-    let slice_end = slice_start + len as usize - mem::size_of::<i32>();
-
-    match stream.read_exact(&mut bytes[slice_start..slice_end]).await {
-        Ok(_) => (),
-        Err(err) => {
-            return Err(Error::SocketError(format!(
-                "Error reading message from socket - Code: {:?}, Error: {:?}",
-                code, err
-            )))
-        }
-    };
+    let mut body = (&mut *stream).take((len as usize - mem::size_of::<i32>()) as u64);
+    while bytes.len() < total {
+        bytes.reserve((total - bytes.len()).min(MESSAGE_PREALLOCATION));
+        let err = match body.read_buf(&mut bytes).await {
+            Ok(0) => std::io::Error::from(std::io::ErrorKind::UnexpectedEof),
+            Ok(_) => continue,
+            Err(err) => err,
+        };
+        return Err(Error::SocketError(format!(
+            "Error reading message from socket - Code: {:?}, Error: {:?}",
+            code, err
+        )));
+    }
 
     Ok(bytes)
 }
