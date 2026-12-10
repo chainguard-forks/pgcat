@@ -709,7 +709,11 @@ where
 
     let mut body = (&mut *stream).take((len as usize - mem::size_of::<i32>()) as u64);
     while bytes.len() < total {
-        bytes.reserve((total - bytes.len()).min(MESSAGE_PREALLOCATION));
+        // Grow only once the buffer is full. Reserving while there is still
+        // spare room makes BytesMut double it before any body has arrived.
+        if bytes.len() == bytes.capacity() {
+            bytes.reserve((total - bytes.len()).min(MESSAGE_PREALLOCATION));
+        }
         let err = match body.read_buf(&mut bytes).await {
             Ok(0) => std::io::Error::from(std::io::ErrorKind::UnexpectedEof),
             Ok(_) => continue,
