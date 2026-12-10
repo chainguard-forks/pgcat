@@ -88,27 +88,29 @@ async fn read_message_memory_follows_bytes_received_not_declared_length() {
         max_alloc: usize,
     }
 
+    // Before any body arrives, read_message() may hold at most 64 KiB.
     let cases = [
         Case {
             name: "declares MAX_MESSAGE_LEN, sends no body",
             declared_len: MAX_MESSAGE_LEN,
             body_sent: 0,
             want_ok: false,
-            max_alloc: MIB,
+            max_alloc: 64 * KIB,
         },
         Case {
             name: "declares 256 MiB, sends no body",
             declared_len: 256 * MIB as i32,
             body_sent: 0,
             want_ok: false,
-            max_alloc: MIB,
+            max_alloc: 64 * KIB,
         },
         Case {
             name: "declares MAX_MESSAGE_LEN, sends 100 KiB then closes",
             declared_len: MAX_MESSAGE_LEN,
             body_sent: 100 * KIB,
             want_ok: false,
-            max_alloc: MIB,
+            // The buffer may double as it grows, so allow twice what was sent.
+            max_alloc: 2 * (100 * KIB + 5),
         },
         Case {
             name: "declares and sends a 4 MiB body",
