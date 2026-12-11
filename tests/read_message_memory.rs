@@ -112,13 +112,21 @@ async fn read_message_memory_follows_bytes_received_not_declared_length() {
             // The buffer may double as it grows, so allow twice what was sent.
             max_alloc: 2 * (100 * KIB + 5),
         },
+        // A complete message never needs a buffer larger than itself, even
+        // when its size is just past a power of two.
         Case {
             name: "declares and sends a 4 MiB body",
             declared_len: 4 * MIB as i32 + 4,
             body_sent: 4 * MIB,
             want_ok: true,
-            // The buffer may double as it grows, so allow twice the message.
-            max_alloc: 2 * (4 * MIB + 5) + MIB,
+            max_alloc: 4 * MIB + 5,
+        },
+        Case {
+            name: "declares and sends a 100 KiB body",
+            declared_len: 100 * KIB as i32 + 4,
+            body_sent: 100 * KIB,
+            want_ok: true,
+            max_alloc: 100 * KIB + 5,
         },
         Case {
             name: "declares and sends an empty body",

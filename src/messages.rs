@@ -654,10 +654,8 @@ where
 /// constants::MAX_STARTUP_PACKET_LEN and MAX_AUTH_TOKEN_LEN).
 pub const MAX_MESSAGE_LEN: i32 = 1024 * 1024 * 1024 - 2;
 
-/// Most memory read_message() reserves for a message before its body arrives,
-/// and the most extra space it requests in one step while reading the body.
-/// (BytesMut may round a request up, but the buffer stays proportional to the
-/// bytes received.)
+/// Most memory read_message() reserves for a message before its body arrives.
+/// Past this, the buffer doubles as the body fills it, up to the message size.
 const MESSAGE_PREALLOCATION: usize = 64 * 1024;
 
 /// Read a complete message from the socket.
@@ -709,10 +707,15 @@ where
 
     let mut body = (&mut *stream).take((len as usize - mem::size_of::<i32>()) as u64);
     while bytes.len() < total {
-        // Grow only once the buffer is full. Reserving while there is still
-        // spare room makes BytesMut double it before any body has arrived.
+        // Grow only once the buffer is full, doubling but never past the
+        // message size. BytesMut::reserve() would at least double, leaving a
+        // complete message in a buffer up to twice its size, so allocate the
+        // exact new capacity and copy instead.
         if bytes.len() == bytes.capacity() {
-            bytes.reserve((total - bytes.len()).min(MESSAGE_PREALLOCATION));
+            let new_capacity = total.min(bytes.capacity() * 2);
+            let mut grown = BytesMut::with_capacity(new_capacity);
+            grown.extend_from_slice(&bytes);
+            bytes = grown;
         }
         let err = match body.read_buf(&mut bytes).await {
             Ok(0) => std::io::Error::from(std::io::ErrorKind::UnexpectedEof),
@@ -1576,7 +1579,8 @@ mod tests {
     /// however the bytes are split across reads.
     #[tokio::test]
     async fn read_message_consumes_exactly_one_message() {
-        let cases = [
+        // (name, body length, bytes per read)
+        let cases: [(&str, usize, usize); 5] = [
             ("small body, whole stream", 5, usize::MAX),
             ("small body, 1-byte reads", 5, 1),
             ("small body, 7-byte reads", 5, 7),
