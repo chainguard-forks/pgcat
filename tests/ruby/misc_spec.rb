@@ -499,6 +499,24 @@ describe "Miscellaneous" do
       state
     end
 
+    it "discards a backend abandoned in the middle of COPY FROM STDIN" do
+      # Outside a transaction and with no SET, so checkin cleanup sends nothing
+      # and the backend is still waiting for COPY data when the client goes away.
+      socket = PostgresSocket.new('localhost', processes.pgcat.port)
+      socket.send_startup_message("sharding_user", "sharded_db", "sharding_user")
+      socket.send_query_message("CREATE TEMP TABLE leak_probe(x int)"); socket.read_from_server
+      socket.send_query_message("COPY leak_probe FROM STDIN")
+      expect(socket.read_from_server.map { |m| m[:code] }).to include('G')
+      socket.close
+      sleep 0.5 # let the pooler observe the disconnect and return/discard the backend
+
+      expect(inspect_next_client).to eq(
+        statement_timeout: "0",
+        in_transaction: "f",
+        sees_temp_table: "f",
+      )
+    end
+
     it "discards a backend abandoned mid-transaction by a malformed message" do
       # A truncated Close message: on the shipped build this panics in the
       # message parser and unwinds the client task, skipping checkin cleanup; the
@@ -515,6 +533,31 @@ describe "Miscellaneous" do
         in_transaction: "f",
         sees_temp_table: "f",
       )
+    end
+  end
+
+  describe "PasswordMessage length" do
+    let(:processes) { Helpers::Pgcat.single_instance_setup("sharded_db", 1, "transaction") }
+
+    # PostgreSQL's limit for a PasswordMessage is 65535 bytes. The pooler must
+    # close a connection that declares more, rather than size a buffer for it
+    # and wait for the body.
+    def rejects_oversized_password_message(username, database)
+      socket = PostgresSocket.new('localhost', processes.pgcat.port)
+      expect(socket.start_md5_authentication(username, database)).not_to be_nil
+      socket.send_password_message_header(65536)
+      expect(socket.closed_by_peer?(5)).to be(true)
+    ensure
+      socket&.close
+    end
+
+    it "rejects an oversized PasswordMessage from a pool user" do
+      rejects_oversized_password_message("sharding_user", "sharded_db")
+    end
+
+    it "rejects an oversized PasswordMessage from the admin user" do
+      admin_username = processes.pgcat.current_config["general"]["admin_username"]
+      rejects_oversized_password_message(admin_username, "pgcat")
     end
   end
 

@@ -219,7 +219,8 @@ impl QueryRouter {
             return None;
         }
 
-        let query = message_cursor.read_string().unwrap();
+        // A query with no terminator is not a custom command.
+        let query = message_cursor.read_string().ok()?;
 
         let regex_set = match CUSTOM_SQL_REGEX_SET.get() {
             Some(regex_set) => regex_set,
@@ -377,7 +378,7 @@ impl QueryRouter {
         let query = match code {
             // Query
             'Q' => {
-                let query = message_cursor.read_string().unwrap();
+                let query = message_cursor.read_string()?;
                 debug!("Query: '{}'", query);
                 query
             }
@@ -385,10 +386,10 @@ impl QueryRouter {
             // Parse (prepared statement)
             'P' => {
                 // Reads statement name
-                let _name = message_cursor.read_string().unwrap();
+                let _name = message_cursor.read_string()?;
 
                 // Reads query string
-                let query = message_cursor.read_string().unwrap();
+                let query = message_cursor.read_string()?;
 
                 debug!("Prepared statement: '{}'", query);
 
@@ -2285,5 +2286,34 @@ mod test {
         assert!(qr.infer(&ast).is_ok());
         // Should route to replica because mutation cache has expired
         assert_eq!(qr.role(), None);
+    }
+
+    #[test]
+    fn test_unterminated_query_string_is_an_error() {
+        QueryRouter::setup();
+        let mut qr = QueryRouter::new();
+        qr.pool_settings.query_parser_enabled = true;
+
+        // A Query whose string has no terminator.
+        let mut query = BytesMut::new();
+        query.put_u8(b'Q');
+        query.put_i32(4 + 6);
+        query.put_slice(b"SELECT");
+        assert!(qr.parse(&query).is_err());
+        assert!(qr.try_execute_command(&query).is_none());
+
+        // A Parse whose statement name is terminated but whose query is not.
+        let mut parse = BytesMut::new();
+        parse.put_u8(b'P');
+        parse.put_i32(4 + 1 + 6);
+        parse.put_u8(0);
+        parse.put_slice(b"SELECT");
+        assert!(qr.parse(&parse).is_err());
+
+        // A Parse with nothing after the length.
+        let mut empty = BytesMut::new();
+        empty.put_u8(b'P');
+        empty.put_i32(4);
+        assert!(qr.parse(&empty).is_err());
     }
 }
