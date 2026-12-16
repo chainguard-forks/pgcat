@@ -39,6 +39,34 @@ class PostgresSocket
     @socket.write(message.pack('C*'))
   end
 
+  # Sends a StartupMessage and reads the server's MD5 password request.
+  # Returns the salt, or nil when the server asked for something else.
+  def start_md5_authentication(username, database)
+    body = ([196608].pack('l>') +
+            "user\0#{username}\0database\0#{database}\0\0").bytes
+    @socket.write(([body.size + 4].pack('l>').bytes + body).pack('C*'))
+
+    message_code, _message_len = @socket.recv(5).unpack("al>")
+    return nil unless message_code == 'R'
+    return nil unless @socket.recv(4).unpack('l>').pop == 5 # md5
+
+    @socket.recv(4).unpack('CCCC')
+  end
+
+  # Sends only the header of a PasswordMessage that declares the given length.
+  def send_password_message_header(declared_length)
+    @socket.write((['p'.ord] + [declared_length].pack('l>').bytes).pack('C*'))
+  end
+
+  # True when the peer closes the connection within the timeout.
+  def closed_by_peer?(timeout)
+    return false unless IO.select([@socket], nil, nil, timeout)
+
+    @socket.recv(1).empty?
+  rescue Errno::ECONNRESET
+    true
+  end
+
   def send_startup_message(username, database, password)
     message = []
 
@@ -203,6 +231,19 @@ class PostgresSocket
     message.flatten!
     @socket.write(message.flatten.pack('C*'))
     log "[F] Sent f message"
+  end
+
+  # A Close ('C') message whose declared length (4) covers only the length
+  # field, so the body the parser expects (statement/portal type byte + name)
+  # is missing. The pooler must reject this without panicking or leaving the
+  # checked-out backend dirty.
+  def send_malformed_close_message
+    message = []
+    message << "C".ord
+    message << [4].pack('l>').unpack('CCCC') # declared length 4, no body
+    message.flatten!
+    @socket.write(message.flatten.pack('C*'))
+    log "[F] Sent malformed Close message (empty body)"
   end
 
   def send_flush_message

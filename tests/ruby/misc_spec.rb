@@ -465,6 +465,102 @@ describe "Miscellaneous" do
     end
   end
 
+  describe "Abnormal client exit does not leak state to the next client" do
+    # Primary-only pool, pool_size 1: the next client is guaranteed the same
+    # backend connection, so any state left on it is observable.
+    let(:processes) { Helpers::Pgcat.single_instance_setup("sharded_db", 1, "transaction") }
+
+    # Client A logs in over a raw socket, opens a transaction and dirties the
+    # session (an open transaction, a temp table and a non-default
+    # statement_timeout), then leaves via `trigger` while the backend is still
+    # checked out. A clean checkin would ROLLBACK and reset all of this; the bug
+    # is that an abnormal exit skips checkin cleanup and the dirty backend is
+    # handed to the next client.
+    def dirty_then_leave
+      socket = PostgresSocket.new('localhost', processes.pgcat.port)
+      socket.send_startup_message("sharding_user", "sharded_db", "sharding_user")
+      socket.send_query_message("BEGIN"); socket.read_from_server
+      socket.send_query_message("CREATE TEMP TABLE leak_probe(x int)"); socket.read_from_server
+      socket.send_query_message("SET statement_timeout TO 12345"); socket.read_from_server
+      yield socket
+      socket.close
+      sleep 0.5 # let the pooler observe the disconnect and return/discard the backend
+    end
+
+    # Inspect the backend the next client is given.
+    def inspect_next_client
+      conn = PG.connect(processes.pgcat.connection_string("sharded_db", "sharding_user"))
+      state = {
+        statement_timeout: conn.async_exec("SHOW statement_timeout")[0]["statement_timeout"],
+        in_transaction: conn.async_exec("SELECT txid_current_if_assigned() IS NOT NULL AS v")[0]["v"],
+        sees_temp_table: conn.async_exec("SELECT to_regclass('pg_temp.leak_probe') IS NOT NULL AS v")[0]["v"],
+      }
+      conn.close
+      state
+    end
+
+    it "discards a backend abandoned in the middle of COPY FROM STDIN" do
+      # Outside a transaction and with no SET, so checkin cleanup sends nothing
+      # and the backend is still waiting for COPY data when the client goes away.
+      socket = PostgresSocket.new('localhost', processes.pgcat.port)
+      socket.send_startup_message("sharding_user", "sharded_db", "sharding_user")
+      socket.send_query_message("CREATE TEMP TABLE leak_probe(x int)"); socket.read_from_server
+      socket.send_query_message("COPY leak_probe FROM STDIN")
+      expect(socket.read_from_server.map { |m| m[:code] }).to include('G')
+      socket.close
+      sleep 0.5 # let the pooler observe the disconnect and return/discard the backend
+
+      expect(inspect_next_client).to eq(
+        statement_timeout: "0",
+        in_transaction: "f",
+        sees_temp_table: "f",
+      )
+    end
+
+    it "discards a backend abandoned mid-transaction by a malformed message" do
+      # A truncated Close message: on the shipped build this panics in the
+      # message parser and unwinds the client task, skipping checkin cleanup; the
+      # hardened parser returns an error instead, but either way the client
+      # handler exits without cleaning up, so the pool must discard the backend.
+      dirty_then_leave { |socket| socket.send_malformed_close_message }
+
+      # A clean backend for the next client: default statement_timeout, not in a
+      # transaction, and no sight of A's temp table. Compared as one hash so a
+      # failure reports every leaked signal at once, not just the first.
+      # (This also proves the pool is still serving clients after the discard.)
+      expect(inspect_next_client).to eq(
+        statement_timeout: "0",
+        in_transaction: "f",
+        sees_temp_table: "f",
+      )
+    end
+  end
+
+  describe "PasswordMessage length" do
+    let(:processes) { Helpers::Pgcat.single_instance_setup("sharded_db", 1, "transaction") }
+
+    # PostgreSQL's limit for a PasswordMessage is 65535 bytes. The pooler must
+    # close a connection that declares more, rather than size a buffer for it
+    # and wait for the body.
+    def rejects_oversized_password_message(username, database)
+      socket = PostgresSocket.new('localhost', processes.pgcat.port)
+      expect(socket.start_md5_authentication(username, database)).not_to be_nil
+      socket.send_password_message_header(65536)
+      expect(socket.closed_by_peer?(5)).to be(true)
+    ensure
+      socket&.close
+    end
+
+    it "rejects an oversized PasswordMessage from a pool user" do
+      rejects_oversized_password_message("sharding_user", "sharded_db")
+    end
+
+    it "rejects an oversized PasswordMessage from the admin user" do
+      admin_username = processes.pgcat.current_config["general"]["admin_username"]
+      rejects_oversized_password_message(admin_username, "pgcat")
+    end
+  end
+
   describe "Idle client timeout" do
     context "idle transaction timeout set to 0" do
       before do

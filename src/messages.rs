@@ -635,6 +635,29 @@ where
     }
 }
 
+/// Upper bound on the declared length of a single protocol message, in bytes,
+/// including the 4-byte length field itself. This is PostgreSQL's own
+/// `PQ_LARGE_MESSAGE_LIMIT` (`MaxAllocSize - 1`, compared against the declared
+/// length before the 4 bytes are subtracted), so a pooler enforcing it can
+/// never refuse a message the server would have accepted.
+///
+/// The length prefix is client-controlled and must be validated before it is
+/// used to size a buffer. Without this bound a single authenticated client
+/// could make the pooler allocate and fill up to 2 GiB per connection by
+/// declaring a large length and never sending the body, and a negative length
+/// panicked on `capacity overflow` before the old post-allocation check ran.
+///
+/// The cap alone does not bound memory: a client may declare a length up to
+/// this and withhold the body. read_message() therefore grows its buffer only
+/// as body bytes arrive (see MESSAGE_PREALLOCATION). The unauthenticated reads
+/// in client.rs use much smaller, phase-specific limits (see
+/// constants::MAX_STARTUP_PACKET_LEN and MAX_AUTH_TOKEN_LEN).
+pub const MAX_MESSAGE_LEN: i32 = 1024 * 1024 * 1024 - 2;
+
+/// Most memory read_message() reserves for a message before its body arrives.
+/// Past this, the buffer doubles as the body fills it, up to the message size.
+const MESSAGE_PREALLOCATION: usize = 64 * 1024;
+
 /// Read a complete message from the socket.
 pub async fn read_message<S>(stream: &mut S) -> Result<BytesMut, Error>
 where
@@ -660,33 +683,50 @@ where
         }
     };
 
-    let mut bytes = BytesMut::with_capacity(len as usize + 1);
-
-    bytes.put_u8(code);
-    bytes.put_i32(len);
-
-    bytes.resize(bytes.len() + len as usize - mem::size_of::<i32>(), b'0');
-
-    let slice_start = mem::size_of::<u8>() + mem::size_of::<i32>();
-    let slice_end = slice_start + len as usize - mem::size_of::<i32>();
-
-    // Avoids a panic
-    if slice_end < slice_start {
+    // Validate the client-supplied length before it is used to size anything.
+    // The length includes its own 4 bytes, so anything below 4 is malformed,
+    // and anything above MAX_MESSAGE_LEN is larger than PostgreSQL itself
+    // would accept. This check must run before the allocation below.
+    if !(4..=MAX_MESSAGE_LEN).contains(&len) {
         return Err(Error::SocketError(format!(
             "Error reading message from socket - Code: {:?} - Length {:?}, Error: {:?}",
             code, len, "Unexpected length value for message"
         )));
     }
 
-    match stream.read_exact(&mut bytes[slice_start..slice_end]).await {
-        Ok(_) => (),
-        Err(err) => {
-            return Err(Error::SocketError(format!(
-                "Error reading message from socket - Code: {:?}, Error: {:?}",
-                code, err
-            )))
+    // The declared length is the client's claim, not bytes it has sent. Size
+    // the buffer from what actually arrives: reserve at most
+    // MESSAGE_PREALLOCATION up front and grow as the body is read, so a client
+    // that declares a large length and withholds the body costs no more than
+    // that.
+    let total = mem::size_of::<u8>() + len as usize;
+    let mut bytes = BytesMut::with_capacity(total.min(MESSAGE_PREALLOCATION));
+
+    bytes.put_u8(code);
+    bytes.put_i32(len);
+
+    let mut body = (&mut *stream).take((len as usize - mem::size_of::<i32>()) as u64);
+    while bytes.len() < total {
+        // Grow only once the buffer is full, doubling but never past the
+        // message size. BytesMut::reserve() would at least double, leaving a
+        // complete message in a buffer up to twice its size, so allocate the
+        // exact new capacity and copy instead.
+        if bytes.len() == bytes.capacity() {
+            let new_capacity = total.min(bytes.capacity() * 2);
+            let mut grown = BytesMut::with_capacity(new_capacity);
+            grown.extend_from_slice(&bytes);
+            bytes = grown;
         }
-    };
+        let err = match body.read_buf(&mut bytes).await {
+            Ok(0) => std::io::Error::from(std::io::ErrorKind::UnexpectedEof),
+            Ok(_) => continue,
+            Err(err) => err,
+        };
+        return Err(Error::SocketError(format!(
+            "Error reading message from socket - Code: {:?}, Error: {:?}",
+            code, err
+        )));
+    }
 
     Ok(bytes)
 }
@@ -739,6 +779,68 @@ pub fn configure_socket(stream: &TcpStream) {
     }
 }
 
+/// Bounds-checked reads over a message buffer.
+///
+/// The `Buf` getters panic when the buffer is shorter than the value being
+/// read. The extended-protocol parsers run on client-supplied bytes inside the
+/// transaction loop while a server connection is checked out, and a panic there
+/// unwinds the client's task, so a truncated message must be reported as an
+/// error instead.
+pub trait CheckedBuf {
+    fn try_u8(&mut self) -> Result<u8, Error>;
+    fn try_i16(&mut self) -> Result<i16, Error>;
+    fn try_i32(&mut self) -> Result<i32, Error>;
+    fn try_skip(&mut self, n: usize) -> Result<(), Error>;
+    fn try_bytes(&mut self, n: usize) -> Result<BytesMut, Error>;
+}
+
+fn short_message(needed: usize, remaining: usize) -> Error {
+    Error::ParseBytesError(format!(
+        "Message too short: needed {} byte(s), {} remaining",
+        needed, remaining
+    ))
+}
+
+impl<B: Buf> CheckedBuf for B {
+    fn try_u8(&mut self) -> Result<u8, Error> {
+        if self.remaining() < 1 {
+            return Err(short_message(1, self.remaining()));
+        }
+        Ok(self.get_u8())
+    }
+
+    fn try_i16(&mut self) -> Result<i16, Error> {
+        if self.remaining() < 2 {
+            return Err(short_message(2, self.remaining()));
+        }
+        Ok(self.get_i16())
+    }
+
+    fn try_i32(&mut self) -> Result<i32, Error> {
+        if self.remaining() < 4 {
+            return Err(short_message(4, self.remaining()));
+        }
+        Ok(self.get_i32())
+    }
+
+    fn try_skip(&mut self, n: usize) -> Result<(), Error> {
+        if self.remaining() < n {
+            return Err(short_message(n, self.remaining()));
+        }
+        self.advance(n);
+        Ok(())
+    }
+
+    fn try_bytes(&mut self, n: usize) -> Result<BytesMut, Error> {
+        if self.remaining() < n {
+            return Err(short_message(n, self.remaining()));
+        }
+        let mut out = BytesMut::zeroed(n);
+        self.copy_to_slice(&mut out);
+        Ok(out)
+    }
+}
+
 pub trait BytesMutReader {
     fn read_string(&mut self) -> Result<String, Error>;
 }
@@ -749,7 +851,15 @@ impl BytesMutReader for Cursor<&BytesMut> {
     fn read_string(&mut self) -> Result<String, Error> {
         let mut buf = vec![];
         match self.read_until(b'\0', &mut buf) {
-            Ok(_) => Ok(String::from_utf8_lossy(&buf[..buf.len() - 1]).to_string()),
+            // read_until also returns Ok at end of input with no terminator
+            // (possibly with an empty buffer), which must not be treated as a
+            // string.
+            Ok(_) if buf.last() == Some(&b'\0') => {
+                Ok(String::from_utf8_lossy(&buf[..buf.len() - 1]).to_string())
+            }
+            Ok(_) => Err(Error::ParseBytesError(
+                "Could not read string: missing terminator".to_string(),
+            )),
             Err(err) => Err(Error::ParseBytesError(err.to_string())),
         }
     }
@@ -833,15 +943,15 @@ impl TryFrom<&BytesMut> for Parse {
 
     fn try_from(buf: &BytesMut) -> Result<Parse, Error> {
         let mut cursor = Cursor::new(buf);
-        let code = cursor.get_u8() as char;
-        let len = cursor.get_i32();
+        let code = cursor.try_u8()? as char;
+        let len = cursor.try_i32()?;
         let name = cursor.read_string()?;
         let query = cursor.read_string()?;
-        let num_params = cursor.get_i16();
+        let num_params = cursor.try_i16()?;
         let mut param_types = Vec::new();
 
         for _ in 0..num_params {
-            param_types.push(cursor.get_i32());
+            param_types.push(cursor.try_i32()?);
         }
 
         Ok(Parse {
@@ -909,7 +1019,7 @@ impl Parse {
     pub fn get_name(buf: &BytesMut) -> Result<String, Error> {
         let mut cursor = Cursor::new(buf);
         // Skip the code and length
-        cursor.advance(mem::size_of::<u8>() + mem::size_of::<i32>());
+        cursor.try_skip(mem::size_of::<u8>() + mem::size_of::<i32>())?;
         cursor.read_string()
     }
 
@@ -961,29 +1071,29 @@ impl TryFrom<&BytesMut> for Bind {
 
     fn try_from(buf: &BytesMut) -> Result<Bind, Error> {
         let mut cursor = Cursor::new(buf);
-        let code = cursor.get_u8() as char;
-        let len = cursor.get_i32();
+        let code = cursor.try_u8()? as char;
+        let len = cursor.try_i32()?;
         let portal = cursor.read_string()?;
         let prepared_statement = cursor.read_string()?;
-        let num_param_format_codes = cursor.get_i16();
+        let num_param_format_codes = cursor.try_i16()?;
         let mut param_format_codes = Vec::new();
 
         for _ in 0..num_param_format_codes {
-            param_format_codes.push(cursor.get_i16());
+            param_format_codes.push(cursor.try_i16()?);
         }
 
-        let num_param_values = cursor.get_i16();
+        let num_param_values = cursor.try_i16()?;
         let mut param_values = Vec::new();
 
         for _ in 0..num_param_values {
-            let param_len = cursor.get_i32();
+            let param_len = cursor.try_i32()?;
             // There is special occasion when the parameter is NULL
             // In that case, param length is defined as -1
             // So if the passed parameter len is over 0
             if param_len > 0 {
-                let mut param = BytesMut::with_capacity(param_len as usize);
-                param.resize(param_len as usize, b'0');
-                cursor.copy_to_slice(&mut param);
+                // The declared parameter length is client-controlled and must
+                // not exceed what is left of the message.
+                let param = cursor.try_bytes(param_len as usize)?;
                 // we push and the length and the parameter into vector
                 param_values.push((param_len, param));
             } else {
@@ -994,11 +1104,11 @@ impl TryFrom<&BytesMut> for Bind {
             }
         }
 
-        let num_result_column_format_codes = cursor.get_i16();
+        let num_result_column_format_codes = cursor.try_i16()?;
         let mut result_columns_format_codes = Vec::new();
 
         for _ in 0..num_result_column_format_codes {
-            result_columns_format_codes.push(cursor.get_i16());
+            result_columns_format_codes.push(cursor.try_i16()?);
         }
 
         Ok(Bind {
@@ -1068,7 +1178,7 @@ impl Bind {
     pub fn get_name(buf: &BytesMut) -> Result<String, Error> {
         let mut cursor = Cursor::new(buf);
         // Skip the code and length
-        cursor.advance(mem::size_of::<u8>() + mem::size_of::<i32>());
+        cursor.try_skip(mem::size_of::<u8>() + mem::size_of::<i32>())?;
         cursor.read_string()?;
         cursor.read_string()
     }
@@ -1077,8 +1187,8 @@ impl Bind {
     pub fn rename(buf: BytesMut, new_name: &str) -> Result<BytesMut, Error> {
         let mut cursor = Cursor::new(&buf);
         // Read basic data from the cursor
-        let code = cursor.get_u8();
-        let current_len = cursor.get_i32();
+        let code = cursor.try_u8()?;
+        let current_len = cursor.try_i32()?;
         let portal = cursor.read_string()?;
         let prepared_statement = cursor.read_string()?;
 
@@ -1122,9 +1232,9 @@ impl TryFrom<&BytesMut> for Describe {
 
     fn try_from(bytes: &BytesMut) -> Result<Describe, Error> {
         let mut cursor = Cursor::new(bytes);
-        let code = cursor.get_u8() as char;
-        let len = cursor.get_i32();
-        let target = cursor.get_u8() as char;
+        let code = cursor.try_u8()? as char;
+        let len = cursor.try_i32()?;
+        let target = cursor.try_u8()? as char;
         let statement_name = cursor.read_string()?;
 
         Ok(Describe {
@@ -1190,9 +1300,9 @@ impl TryFrom<&BytesMut> for Close {
 
     fn try_from(bytes: &BytesMut) -> Result<Close, Error> {
         let mut cursor = Cursor::new(bytes);
-        let code = cursor.get_u8() as char;
-        let len = cursor.get_i32();
-        let close_type = cursor.get_u8() as char;
+        let code = cursor.try_u8()? as char;
+        let len = cursor.try_i32()?;
+        let close_type = cursor.try_u8()? as char;
         let name = cursor.read_string()?;
 
         Ok(Close {
@@ -1431,8 +1541,196 @@ impl PgErrorMsg {
 
 #[cfg(test)]
 mod tests {
-    use crate::messages::PgErrorMsg;
+    use crate::errors::Error;
+    use crate::messages::{read_message, PgErrorMsg, MAX_MESSAGE_LEN};
+    use bytes::BufMut;
     use log::{error, info};
+    use tokio::io::AsyncWriteExt;
+
+    /// Frame a message as the wire would carry it: one code byte, a big-endian
+    /// i32 length (which includes its own 4 bytes), then the body.
+    fn framed(code: u8, len: i32, body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(5 + body.len());
+        out.put_u8(code);
+        out.put_i32(len);
+        out.extend_from_slice(body);
+        out
+    }
+
+    async fn read_framed(wire: &[u8]) -> Result<bytes::BytesMut, Error> {
+        let (mut client, mut server) = tokio::io::duplex(64);
+        client.write_all(wire).await.unwrap();
+        drop(client);
+        read_message(&mut server).await
+    }
+
+    #[tokio::test]
+    async fn read_message_accepts_well_formed_lengths() {
+        let msg = read_framed(&framed(b'Q', 4 + 5, b"hello")).await.unwrap();
+        assert_eq!(&msg[..], &framed(b'Q', 9, b"hello")[..]);
+
+        // A length of exactly 4 is a message with an empty body.
+        let msg = read_framed(&framed(b'S', 4, b"")).await.unwrap();
+        assert_eq!(&msg[..], &framed(b'S', 4, b"")[..]);
+    }
+
+    /// Clients pipeline messages, so read_message() must consume exactly one
+    /// message and leave the next one, and anything after it, on the stream,
+    /// however the bytes are split across reads.
+    #[tokio::test]
+    async fn read_message_consumes_exactly_one_message() {
+        // (name, body length, bytes per read)
+        let cases: [(&str, usize, usize); 5] = [
+            ("small body, whole stream", 5, usize::MAX),
+            ("small body, 1-byte reads", 5, 1),
+            ("small body, 7-byte reads", 5, 7),
+            (
+                "body larger than the preallocation, whole stream",
+                70_000,
+                usize::MAX,
+            ),
+            (
+                "body larger than the preallocation, 4093-byte reads",
+                70_000,
+                4093,
+            ),
+        ];
+
+        for (name, body_len, chunk) in cases {
+            let body: Vec<u8> = (0..body_len).map(|i| (i % 251) as u8).collect();
+            let first = framed(b'Q', 4 + body_len as i32, &body);
+            let second = framed(b'S', 4, b"");
+            let trailing = b"trailing bytes";
+            let wire = [&first[..], &second[..], &trailing[..]].concat();
+
+            let mut stream = tokio_test::io::Builder::new();
+            for piece in wire.chunks(chunk.min(wire.len())) {
+                stream.read(piece);
+            }
+            let mut stream = stream.build();
+
+            let got = read_message(&mut stream).await;
+            assert_eq!(
+                got.as_ref().map(|m| &m[..]).ok(),
+                Some(&first[..]),
+                "{name}: first message (got len {:?})",
+                got.as_ref().map(|m| m.len())
+            );
+            let got = read_message(&mut stream).await;
+            assert_eq!(
+                got.as_ref().map(|m| &m[..]).ok(),
+                Some(&second[..]),
+                "{name}: second message (got {got:?})"
+            );
+            let mut rest = Vec::new();
+            tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut rest)
+                .await
+                .unwrap();
+            assert_eq!(&rest[..], &trailing[..], "{name}: bytes after the messages");
+        }
+    }
+
+    /// The declared length is client-controlled and must be range-checked
+    /// before it is used to size a buffer. Before the check was hoisted, a
+    /// negative length panicked with `capacity overflow` and a huge positive
+    /// one allocated and filled up to 2 GiB before anything was read.
+    #[tokio::test]
+    async fn read_message_rejects_out_of_range_lengths_before_allocating() {
+        for len in [
+            0,
+            1,
+            2,
+            3,
+            -1,
+            -1000,
+            i32::MIN,
+            i32::MIN + 4,
+            MAX_MESSAGE_LEN + 1,
+            i32::MAX,
+        ] {
+            // Only the header is written: if the length were used before being
+            // validated, the huge values would allocate here.
+            match read_framed(&framed(b'Q', len, b"")).await {
+                Err(Error::SocketError(msg)) => {
+                    assert!(
+                        msg.contains("Unexpected length value"),
+                        "len {len}: unexpected error text {msg:?}"
+                    );
+                }
+                other => panic!("len {len}: expected SocketError, got {other:?}"),
+            }
+        }
+    }
+
+    /// The extended-protocol parsers run on client bytes inside the
+    /// transaction loop, while a server connection is checked out. A
+    /// well-framed message (length in range) with a truncated body must be
+    /// rejected with Err. A panic there skips checkin_cleanup() and returns the
+    /// backend to the pool with the client's transaction and session state.
+    #[test]
+    fn extended_protocol_parsers_reject_truncated_bodies() {
+        use crate::messages::{Bind, Close, Describe, Parse};
+        use bytes::BytesMut;
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        fn msg(code: u8, body: &[u8]) -> BytesMut {
+            let mut m = BytesMut::new();
+            m.put_u8(code);
+            m.put_i32(4 + body.len() as i32);
+            m.put_slice(body);
+            m
+        }
+
+        type Parser = fn(&BytesMut) -> Result<(), Error>;
+        let cases: &[(&str, BytesMut, Parser)] = &[
+            (
+                "Close: empty body (parsed in default config)",
+                msg(b'C', b""),
+                |m| Close::try_from(m).map(|_| ()),
+            ),
+            (
+                "Close: type byte, no name terminator",
+                msg(b'C', b"S"),
+                |m| Close::try_from(m).map(|_| ()),
+            ),
+            ("Describe: empty body", msg(b'D', b""), |m| {
+                Describe::try_from(m).map(|_| ())
+            }),
+            ("Parse::get_name: empty body", msg(b'P', b""), |m| {
+                Parse::get_name(m).map(|_| ())
+            }),
+            (
+                "Parse: param count exceeds body",
+                msg(b'P', b"\0\0\x00\x10"),
+                |m| Parse::try_from(m).map(|_| ()),
+            ),
+            ("Bind::get_name: empty body", msg(b'B', b""), |m| {
+                Bind::get_name(m).map(|_| ())
+            }),
+            (
+                "Bind: parameter length exceeds body",
+                msg(b'B', b"\0\0\x00\x00\x00\x01\x7f\xff\xff\xff"),
+                |m| Bind::try_from(m).map(|_| ()),
+            ),
+        ];
+
+        let mut failures = vec![];
+        for (name, m, parse) in cases {
+            match catch_unwind(AssertUnwindSafe(|| parse(m))) {
+                Ok(Err(_)) => {}
+                Ok(Ok(())) => failures.push(format!("{name}: accepted {:?}", &m[..])),
+                Err(p) => {
+                    let why = p
+                        .downcast_ref::<String>()
+                        .cloned()
+                        .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
+                        .unwrap_or_default();
+                    failures.push(format!("{name}: panicked ({why}) on {:?}", &m[..]));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
 
     fn field(kind: char, content: &str) -> Vec<u8> {
         format!("{kind}{content}\0").as_bytes().to_vec()
