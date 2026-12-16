@@ -152,7 +152,8 @@ impl QueryRouter {
                 // For Parse and Query messages peek to see if they specify a shard_id as a comment early in the statement
                 'P' | 'Q' => {
                     // Check only the first block of bytes configured by the pool settings
-                    let seg = cmp::min(len - 5, self.pool_settings.regex_search_limit);
+                    let seg =
+                        cmp::min(len.saturating_sub(5), self.pool_settings.regex_search_limit);
 
                     let query_start_index = mem::size_of::<u8>() + mem::size_of::<i32>();
 
@@ -1948,5 +1949,26 @@ mod test {
         empty.put_u8(b'P');
         empty.put_i32(4);
         assert!(qr.parse(&empty).is_err());
+    }
+
+    #[test]
+    fn test_empty_message_with_comment_routing() {
+        QueryRouter::setup();
+        let cases: [(&str, u8); 2] = [("empty Query", b'Q'), ("empty Parse", b'P')];
+        for (name, code) in cases {
+            let mut qr = QueryRouter::new();
+            qr.pool_settings.shard_id_regex = Some(Regex::new(r"/\* shard_id: (\d+) \*/").unwrap());
+            let mut msg = BytesMut::new();
+            msg.put_u8(code);
+            msg.put_i32(4);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                qr.try_execute_command(&msg)
+            }));
+            assert!(
+                result.is_ok(),
+                "{name}: try_execute_command panicked on {:?}",
+                &msg[..]
+            );
+        }
     }
 }
