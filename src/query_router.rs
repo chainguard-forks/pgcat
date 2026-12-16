@@ -173,10 +173,8 @@ impl QueryRouter {
                 // For Parse and Query messages peek to see if they specify a shard_id as a comment early in the statement
                 'P' | 'Q' => {
                     // Check only the first block of bytes configured by the pool settings
-                    let seg = cmp::min(
-                        len.saturating_sub(5),
-                        self.pool_settings.regex_search_limit,
-                    );
+                    let seg =
+                        cmp::min(len.saturating_sub(5), self.pool_settings.regex_search_limit);
 
                     let query_start_index = mem::size_of::<u8>() + mem::size_of::<i32>();
 
@@ -2333,7 +2331,11 @@ mod test {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 qr.try_execute_command(&msg)
             }));
-            assert!(result.is_ok(), "{name}: try_execute_command panicked on {:?}", &msg[..]);
+            assert!(
+                result.is_ok(),
+                "{name}: try_execute_command panicked on {:?}",
+                &msg[..]
+            );
         }
     }
 }
