@@ -49,7 +49,7 @@ where
     }
 
     let len = query.get_i32() as usize;
-    let query = String::from_utf8_lossy(&query[..len - 5]).to_string();
+    let query = String::from_utf8_lossy(&query[..len.saturating_sub(5)]).to_string();
 
     trace!("Admin query: {}", query);
 
@@ -996,4 +996,38 @@ where
     res.put_u8(b'I');
 
     write_all_half(stream, &res).await
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use parking_lot::Mutex;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn test_admin_short_query() {
+        // (name, declared length, body); the length counts itself (4) plus the body.
+        let cases: [(&str, i32, &[u8]); 2] = [
+            ("empty Query, no body", 4, b""),
+            ("Query with only the terminator", 5, b"\0"),
+        ];
+        for (name, len, body) in cases {
+            let mut msg = BytesMut::new();
+            msg.put_u8(b'Q');
+            msg.put_i32(len);
+            msg.put_slice(body);
+            let bytes = msg.to_vec();
+            let map: ClientServerMap = Arc::new(Mutex::new(HashMap::new()));
+            let joined = tokio::spawn(async move {
+                let mut out: Vec<u8> = Vec::new();
+                handle_admin(&mut out, msg, map).await
+            })
+            .await;
+            assert!(
+                joined.is_ok(),
+                "{name}: handle_admin panicked on {bytes:?}: {:?}",
+                joined.err()
+            );
+        }
+    }
 }
